@@ -40,6 +40,7 @@
     { id: 'opencode', portableAccountKey: true, label: 'OpenCode' },
     { id: 'cursor', portableAccountKey: true, label: 'Cursor' },
     { id: 'antigravity', label: 'Antigravity' },
+    { id: 'gemini', label: 'Gemini' },
     // Keys identify the API key or sign-in account within each lane; matching display emails do not establish identity.
     { id: 'cline', portableAccountKey: true, label: 'Cline' },
     { id: 'factory', portableAccountKey: true, label: 'Factory Droid' },
