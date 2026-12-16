@@ -1,0 +1,148 @@
+diff --git a/crates/tokscale-core/src/lib.rs b/crates/tokscale-core/src/lib.rs
+index 852863c..a512c5b 100644
+--- a/crates/tokscale-core/src/lib.rs
++++ b/crates/tokscale-core/src/lib.rs
+@@ -2577,6 +2577,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
+             parsed.consumed_offset,
+             parsed.state,
+             parsed.fallback_timestamp_indices,
++            None,
+         );
+
+         (
+@@ -2618,8 +2619,13 @@ fn parse_all_messages_streaming<S: MessageSink>(
+         consumed_offset: u64,
+         state: sessions::codex::CodexParseState,
+         fallback_timestamp_indices: Vec<usize>,
++        verified: Option<message_cache::SourceFingerprint>,
+     ) -> Option<message_cache::CachedSourceEntry> {
+-        let fingerprint = message_cache::SourceFingerprint::from_codex_path(path)?;
++        let fingerprint = match verified {
++            Some(fp) if message_cache::SourceFingerprint::codex_path_matches(path, &fp) => fp,
++            Some(_) => return None,
++            None => message_cache::SourceFingerprint::from_codex_path(path)?,
++        };
+         let codex_incremental = if sessions::utils::is_zst_path(path) {
+             message_cache::CodexIncrementalCache {
+                 state,
+@@ -3881,10 +3887,18 @@ fn parse_all_messages_streaming<S: MessageSink>(
+             // only to discard that digest before parsing it.
+             return parse_full_log_source(path, pricing, is_headless);
+         }
+-        let Some(fingerprint_status) = message_cache::SourceFingerprint::check_codex_path(
+-            path,
+-            cached.as_ref().map(|entry| &entry.fingerprint),
+-        ) else {
++        let entry = cached.as_ref().expect("cached source checked above");
++        let append = entry
++            .codex_incremental
++            .as_ref()
++            .filter(|_| {
++                !sessions::utils::is_zst_path(path) && entry.billing_identity_generation != 0
++            })
++            .and_then(|state| message_cache::SourceFingerprint::check_codex_append(path, state));
++        let Some((fingerprint_status, prefix_matches)) = append.or_else(|| {
++            message_cache::SourceFingerprint::check_codex_path(path, Some(&entry.fingerprint))
++                .map(|status| (status, false))
++        }) else {
+             let entry = cached.expect("cached source checked above");
+             if entry.billing_identity_generation == 0 {
+                 return preserve_cached(entry, path, pricing, is_headless, price_window);
+@@ -3967,9 +3981,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
+
+             if !sessions::utils::is_zst_path(path) {
+                 if let Some(codex_incremental) = cached.codex_incremental.as_ref() {
+-                    if fingerprint.size > codex_incremental.consumed_offset
+-                        && message_cache::codex_prefix_matches(path, codex_incremental)
+-                    {
++                    if fingerprint.size > codex_incremental.consumed_offset && prefix_matches {
+                         let parsed = sessions::codex::parse_codex_file_incremental(
+                             path,
+                             codex_incremental.consumed_offset,
+@@ -3998,6 +4010,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
+                                 parsed.consumed_offset,
+                                 parsed.state,
+                                 fallback_timestamp_indices.clone(),
++                                Some(fingerprint),
+                             );
+                             if let Some(cache_entry) = cache_entry {
+                                 let messages = finalize_codex_messages(
+diff --git a/crates/tokscale-core/src/message_cache.rs b/crates/tokscale-core/src/message_cache.rs
+index 035481f..41334d0 100644
+--- a/crates/tokscale-core/src/message_cache.rs
++++ b/crates/tokscale-core/src/message_cache.rs
+@@ -486,6 +486,35 @@ impl SourceFingerprint {
+         Self::check_path_with_related(path, std::iter::empty(), cached)
+     }
+
++    /// Hash the old prefix once and continue the same SHA-256 over the suffix.
++    /// Sampling alone would miss an interior rewrite followed by an append.
++    pub(crate) fn check_codex_append(
++        path: &Path,
++        cached: &CodexIncrementalCache,
++    ) -> Option<(FingerprintStatus, bool)> {
++        let (size, modified_ns) = metadata_signature(path).ok()?;
++        if !cached.ends_with_newline || size <= cached.consumed_offset {
++            return None;
++        }
++        let sample_hashes = compute_sample_hashes(path, size)?;
++        let mut file = File::open(path).ok()?;
++        let mut hasher = Sha256::new();
++        hash_file_range(&mut file, &mut hasher, cached.consumed_offset)?;
++        let prefix: [u8; 32] = hasher.clone().finalize().into();
++        hash_file_range(&mut file, &mut hasher, size - cached.consumed_offset)?;
++        let fingerprint = Self {
++            size,
++            modified_ns,
++            sample_hashes,
++            content_hash: hasher.finalize().into(),
++            related_files: Vec::new(),
++        };
++        Some((
++            FingerprintStatus::Changed(fingerprint),
++            prefix == cached.prefix_hash,
++        ))
++    }
++
+     pub(crate) fn check_codex_path(
+         path: &Path,
+         cached: Option<&Self>,
+@@ -506,7 +535,7 @@ impl SourceFingerprint {
+         Self::from_codex_path(path).map(FingerprintStatus::Changed)
+     }
+
+-    fn codex_path_matches(path: &Path, cached: &Self) -> bool {
++    pub(crate) fn codex_path_matches(path: &Path, cached: &Self) -> bool {
+         let related_match = if crate::sessions::utils::is_zst_path(path) {
+             cached.related_files.as_slice() == [codex_archive_limit_fingerprint(path)]
+         } else {
+@@ -6141,7 +6170,11 @@ fn hash_prefix(path: &Path, len: u64) -> Option<[u8; 32]> {
+
+     let mut file = File::open(path).ok()?;
+     let mut hasher = Sha256::new();
+-    let mut remaining = len;
++    hash_file_range(&mut file, &mut hasher, len)?;
++    Some(hasher.finalize().into())
++}
++
++fn hash_file_range(file: &mut File, hasher: &mut Sha256, mut remaining: u64) -> Option<()> {
+     let mut buffer = [0_u8; HASH_BUFFER_BYTES];
+
+     while remaining > 0 {
+@@ -6154,7 +6187,7 @@ fn hash_prefix(path: &Path, len: u64) -> Option<[u8; 32]> {
+         remaining -= read as u64;
+     }
+
+-    Some(hasher.finalize().into())
++    Some(())
+ }
+
+ #[cfg(test)]
+@@ -6221,6 +6254,7 @@ fn file_ends_with_newline(path: &Path, size: u64) -> bool {
+     file.read_exact(&mut byte).is_ok() && byte[0] == b'\n'
+ }
+
++#[cfg(test)]
+ pub(crate) fn codex_prefix_matches(path: &Path, cached: &CodexIncrementalCache) -> bool {
+     if cached.consumed_offset > 0 && !cached.ends_with_newline {
+         return false;
