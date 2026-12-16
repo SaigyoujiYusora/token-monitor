@@ -1233,6 +1233,7 @@ async function collectUsageOnce(options) {
     : normalizeOsInfo(options.osInfo);
   const localSessionMetadataDeps = {
     ...(options.sessionMetadataDeps || {}),
+    transcriptFacts: options.transcriptFacts,
     env: options.env || options.sessionMetadataDeps?.env,
     customScanPaths: options.customScanPaths,
     antigravityAcpPaths,
@@ -1413,8 +1414,30 @@ async function collectUsageOnce(options) {
       month = applyPeriodDelta(anchor.month, today, anchor.today);
       allTime = applyPeriodDelta(anchor.allTime, today, anchor.today);
     } else if (normalizedClients) {
-      // One windowed scan where the binary supports it: each range otherwise
-      // pays the same full load.
+      // When there is no usable Today anchor, a date-limited query can use
+      // Tokscale's date index instead of making the widget wait for all-time
+      // history. Keep the preview out of accounting and never run scans in parallel.
+      let previewed = false;
+      if (options.previewTodayFirst && typeof options.onProgress === 'function' && runTokscaleWindowsScan) {
+        try {
+          const json = await runTokscaleFn({
+            clients: normalizedClients, flags: ['--today'], commandTimeoutMs, signal: options.signal
+          });
+          throwIfAborted(options.signal);
+          const partial = extractScanBundle(json, { partitions: false }).period;
+          applySessionMetadata({ today: partial }, options.homeDir || os.homedir(), {
+            ...options.sessionMetadataDeps, env: localSessionMetadataDeps.env,
+            customScanPaths: options.customScanPaths, antigravityAcpPaths,
+            transcriptFacts: options.transcriptFacts, resolveProjects: projectsEnabled
+          });
+          emitProgress({ today: partial });
+          previewed = true;
+        } catch (error) {
+          throwIfAborted(options.signal);
+          if (error?.code === 'termination-unconfirmed') throw error;
+          assertCollectionCalendar();
+        }
+      }
       const windowed = await runFullWindowsFn(normalizedClients);
       throwIfAborted(options.signal);
       if (windowed) {
@@ -1422,6 +1445,10 @@ async function collectUsageOnce(options) {
         today = todayBundle.period;
         todayPartitions = todayBundle.byClient;
         month = extractScanBundle(windowed.month, { partitions: false }).period;
+        if (!previewed && options.previewTodayFirst && typeof options.onProgress === 'function') {
+          decorateLocalPeriods({ today });
+          emitProgress({ today });
+        }
         if (typeof options.onProgress === 'function') decorateLocalPeriods({ today, month });
         emitProgress({ today, month });
         allTime = extractScanBundle(windowed.allTime, { partitions: false }).period;
@@ -1529,6 +1556,7 @@ async function collectUsageOnce(options) {
       }
     } else {
       sessionIdentitiesComplete = decorateLocalPeriods({ today, month, allTime }, { retryMisses: true });
+      await options.transcriptFacts?.flush();
     }
     todayPartitions = completeTodayPartitions(todayPartitions, normalizedClients);
     // Partition metadata is internal but must remain as complete as the public
@@ -2597,6 +2625,9 @@ function startCollector(options) {
   // valid for today and configFingerprint matches, only --today is scanned
   // and month/allTime are derived via applyPeriodDelta.
   const anchorPath = path.join(sharedDataDir(), 'collector-anchor.json');
+  const transcriptFacts = process.platform === 'win32' && options.anchorPersistenceEnabled !== false
+    && options.agentRuntime === 'electron-widget'
+    ? require('./transcriptFacts').createTranscriptFacts() : null;
   let pendingAnchorWrite;
   let anchorWrites;
   let deferredAnchorWrite = null;
@@ -2911,6 +2942,9 @@ function startCollector(options) {
       const watchEvent = String(reason || '').startsWith('watch:');
       const summary = await collectUsageOnce({
         ...options,
+        transcriptFacts,
+        previewTodayFirst: Boolean(transcriptFacts && !initialCollectionComplete && !anchor && onPreview
+          && transcriptFacts.size >= 500 && !options.runTokscale && !options.runTokscaleWindows),
         ampSyncManaged: true,
         antigravityAcpPaths,
         ...(tickCursorSnapshot ? { cursorSnapshot: tickCursorSnapshot } : {}),

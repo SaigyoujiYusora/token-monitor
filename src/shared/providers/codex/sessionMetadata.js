@@ -6,7 +6,7 @@ const { resolveSqlite, openDb } = require('../../sqliteReadOnly');
 const { findCodexSessionFiles, codexSessionFile, codexHomeDir, codexSessionHomes } = require('../../sessionFiles');
 const t3SessionMetadata = require('../../t3/sessionMetadata');
 const { expandHomePath, t3HomeDir, discoverT3DbPaths } = t3SessionMetadata;
-const { withTranscriptRead } = require('./transcript');
+const { isCompressedCodexTranscript, withTranscriptRead } = require('./transcript');
 const { nativeIdForFile } = require('./sessionIdentity');
 const { shouldReadSessionContext } = require('../../sessionContext');
 const { normalizeReasoningEffort } = require('../../sessionLive');
@@ -255,9 +255,29 @@ function resolveSessionMetadata(sessionIds, context) {
   // attempted only once that timestamp says the session could still be open —
   // `fileSessionMetadata` has to run first for that reason.
   const decorate = (sessionId, filePath) => {
-    const meta = context.fileSessionMetadata(sessionId, filePath, result.get(sessionId));
-    const nativeSessionId = nativeIdForFile(filePath);
+    const slot = isCompressedCodexTranscript(filePath)
+      ? deps.transcriptFacts?.lookup(filePath, ['codex', sessionId, context.resolveProjects])
+      : null;
+    // Catalog titles and live state must still refresh independently of the
+    // archive. Only reuse the immutable facts read from the transcript.
+    const cached = slot?.value;
+    const useCache = cached && typeof cached.lastUsedAt === 'string'
+      && typeof cached.nativeSessionId === 'string' && !shouldReadSessionContext(cached.lastUsedAt, context.now)
+      && (!context.needsProject(sessionId) || cached.projectId);
+    const meta = useCache
+      ? { ...result.get(sessionId), startedAt: cached.startedAt, lastUsedAt: cached.lastUsedAt }
+      : context.fileSessionMetadata(sessionId, filePath, result.get(sessionId));
+    if (useCache && context.needsProject(sessionId)) {
+      meta.projectId = cached.projectId;
+      meta.projectLabel = cached.projectLabel;
+    }
+    const nativeSessionId = useCache ? cached.nativeSessionId : nativeIdForFile(filePath);
     if (nativeSessionId) meta.nativeSessionId = nativeSessionId;
+    if (slot && !useCache && nativeSessionId && meta.lastUsedAt) {
+      const { startedAt, lastUsedAt, projectId, projectLabel } = meta;
+      slot.save({ startedAt, lastUsedAt, nativeSessionId,
+        ...(context.needsProject(sessionId) ? { projectId, projectLabel } : {}) });
+    }
     // Explicitly clear legacy countdowns, including sessions outside the tail-read window.
     meta.promptCache = null;
     if (!shouldReadSessionContext(meta.lastUsedAt, context.now)) return meta;

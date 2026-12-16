@@ -340,6 +340,7 @@ function sessionMetadataMap(periods, home = os.homedir(), deps = {}) {
     now,
     periods,
     resolveProjects,
+    needsProject: (sessionId) => resolveProjects && !attributed.has(`${client}:${sessionId}`),
     projectIdentity,
     isoFromDate,
     // Reading a transcript in full to recover its project path is the expensive

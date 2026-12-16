@@ -120,7 +120,12 @@ function resolveSessionMetadata(sessionIds, context) {
       fileCache.set(key, entry);
     }
     const readState = deps.readDshSessionState || readDshSessionState;
-    const sessionState = readState(entry.filePath, entry.sessionState);
+    const slot = !entry.sessionState && entry.filePath.endsWith('.zstd')
+      ? deps.transcriptFacts?.lookup(entry.filePath, ['dsh', sessionId]) : null;
+    const sessionState = readState(entry.filePath, entry.sessionState || slot?.value || undefined);
+    if (slot && sessionState !== slot.value && sessionState?.continuity && sessionState.offset === sessionState.size) {
+      slot.save(sessionState);
+    }
     if (sessionState !== entry.sessionState) {
       entry = { ...entry, sessionState };
       fileCache.set(key, entry);
