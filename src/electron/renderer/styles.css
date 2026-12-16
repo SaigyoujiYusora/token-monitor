@@ -5871,6 +5871,13 @@ input.tm-ui-input:focus,
 .ghost-list.is-pending {
   animation: ghost-pending 1.4s ease-in-out infinite alternate;
 }
+/* A slow initial scan can keep these placeholders visible for minutes.
+   Settle at full opacity after two cycles instead of repainting indefinitely. */
+html.is-windows .limit-row-pending :is(.ghost-bar, .limit-meter),
+html.is-windows .home-module.is-pending .home-ghost-list,
+html.is-windows .ghost-list.is-pending {
+  animation-iteration-count: 2;
+}
 @keyframes ghost-pending {
   to { opacity: 0.45; }
 }

@@ -257,6 +257,10 @@ function tokscaleCommand(options = {}) {
   // Even an offline/local report can otherwise trigger CLI desktop discovery.
   const env = { ...tokscaleEnvWithBlanksDropped(extraDirsEnv, options.platform || process.platform),
     TOKSCALE_CURSOR_SKIP_DESKTOP_IMPORT: '1' };
+  // Bound native model and graph scans independently of Electron's thread pool.
+  if (process.platform === 'win32' && env.RAYON_NUM_THREADS === undefined && env.RAYON_RS_NUM_CPUS === undefined) {
+    env.RAYON_NUM_THREADS = String(Math.min(4, Math.ceil(os.availableParallelism() / 4)));
+  }
   const command = useDirect
     ? { bin: resolved.path, prefixArgs: [], env }
     : { bin: process.execPath, prefixArgs: [TOKSCALE_BIN_JS], env: { ...env, ELECTRON_RUN_AS_NODE: '1' } };
@@ -2596,6 +2600,13 @@ function startCollector(options) {
   let pendingAnchorWrite;
   let anchorWrites;
   let deferredAnchorWrite = null;
+  // Reuse only the historical part of a successful graph. Today is always
+  // collected again, including writes made while the widget was closed.
+  function historyCacheKey() {
+    return JSON.stringify([1, codexDotsVisible, options.dailyHistoryArchiveEnabled === true,
+      options.historyCapDays ?? HISTORY_CAP_DAYS, options.dailyHistoryLiveDays ?? null]);
+  }
+
   function restoreAnchor() {
     if (options.anchorPersistenceEnabled === false) return;
     try {
@@ -2642,6 +2653,14 @@ function startCollector(options) {
         // anchor for previews and let the first interval tick rebuild it.
         const needsDailyRescan = options.dailySessionSyncEnabled === true
           && anchor.nativePastRanges && !anchor.dailySessionPastDays;
+        const cached = saved.historyCache;
+        const age = Date.now() - cached?.reconciledAt;
+        if (historyEnabled && cached?.key === historyCacheKey() && cached.dateKey === saved.dateKey
+          && Number.isFinite(cached.reconciledAt) && age >= 0 && age < FULL_HISTORY_INTERVAL_MS
+          && Array.isArray(cached.contributions)
+          && cached.contributions.every(row => typeof row?.date === 'string' && row.date < saved.dateKey)) {
+          historyBaseline = cached;
+        }
         if (trust.capturedAtMs !== null && !needsDailyRescan) lastFullScanAt = trust.capturedAtMs;
       }
     } catch (_) {}
@@ -2701,6 +2720,12 @@ function startCollector(options) {
         ...(anchor.nativePastRanges ? { nativePastRanges: anchor.nativePastRanges } : {}),
         ...(anchor.dailySessionPastDays ? { dailySessionPastDays: anchor.dailySessionPastDays } : {}),
         configFingerprint: configFingerprint(clients, allTimeSince, options.projectsEnabled, options.customScanPaths, tickPricingRevision, sourceOptions, tickSourceRevision),
+        ...(historyEnabled && historyBaseline && !lastHistoryFailureCode ? {
+          historyCache: {
+            ...historyBaseline, key: historyCacheKey(),
+            contributions: historyBaseline.contributions.filter(row => row.date < historyBaseline.dateKey)
+          }
+        } : {}),
         fullScanAt: new Date(lastFullScanAt).toISOString()
       });
       anchorWrites ||= drainAnchorWrites();
@@ -3164,6 +3189,13 @@ function startCollector(options) {
       let transformedSummary;
       try {
         transformedSummary = await onUpdate?.(summary, reason);
+        if (includeHistory) {
+          // Only restore the old baseline when publication kept the old History.
+          const reconciled = nextHistoryBaseline || (summary.history ? null : baseline);
+          historyBaseline = historyScanSucceeded && reconciled
+            ? { ...reconciled, dateKey: todayKey, reconciledAt: collectedAt.getTime() }
+            : reconciled;
+        }
       } finally {
         const isWatchTick = anchored && watchEvent && !stopped;
         if (anchorChanged) {
@@ -3175,13 +3207,6 @@ function startCollector(options) {
       }
       cachedAntigravityToday = captured?.scannedAntigravityToday ?? cachedAntigravityToday;
       publishedAntigravityMetadata = antigravityMetadata;
-      if (includeHistory) {
-        // Only restore the old baseline when publication kept the old History.
-        const reconciled = nextHistoryBaseline || (summary.history ? null : baseline);
-        historyBaseline = historyScanSucceeded && reconciled
-          ? { ...reconciled, dateKey: todayKey, reconciledAt: collectedAt.getTime() }
-          : reconciled;
-      }
       if (nextHistoryBaseline) lastTodayHistoryAt = collectedAt.getTime();
       if (tickCursorSnapshot) publishedCursorRevision = tickCursorSnapshot.revision;
       if (historyScanSucceeded && !ampImportInProgress) {
